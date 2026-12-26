@@ -1,8 +1,8 @@
-"""떨이 항공권 감시 스크립트.
+"""근교 항공권 감시 스크립트.
 
-1단계: Google Travel Explore로 인천/김포 출발 '어디든' 최저가를 훑고 기록한다.
-2단계: 기록 대비 크게 싸진 도착지만 Google Flights로 정밀 검사한다
-       (수하물 포함 가격, 경유 조건, Google의 평소 가격대 대비 할인율).
+1단계: Google Travel Explore로 인천/김포 출발 근교(일본·대만·중국·홍콩·마카오) 최저가를 훑고 기록한다.
+2단계: 왕복 운임이 상한(config의 tiers) 이하인 도착지만 Google Flights로 정밀 검사한다
+       (실제 운임, 경유 조건, 수하물 추정 요금, 평소 가격대).
 3단계: 통과한 건을 Claude가 요약하고 메일로 보낸다.
 
 사용법:
@@ -138,7 +138,10 @@ def _record_explore(data: dict, duration: int, cfg: dict, history: dict, today: 
         entry = dests.setdefault(code, {"prices": []})
         entry["name"] = item.get("name") or entry.get("name") or code
         entry["country"] = item.get("country") or entry.get("country", "")
-        entry["prices"].append({"d": today_s, "p": price, "start": start_d.isoformat(), "dur": duration})
+        rec = {"d": today_s, "p": price, "start": start_d.isoformat(), "dur": duration}
+        if item.get("end_date"):
+            rec["end"] = item["end_date"][:10]
+        entry["prices"].append(rec)
         entry["prices"] = entry["prices"][-200:]
         n += 1
     return n
@@ -168,15 +171,15 @@ def run_explore(serp: Serp, cfg: dict, history: dict, today: date) -> None:
             break
         _record_explore(data, duration, cfg, history, today)
 
-    # 기본 Explore는 가까운 지역만 돌려줘서, 장거리는 도착 지역을 지정해 며칠에 한 번 따로 훑는다
+    # 기본 Explore는 후쿠오카 같은 도시를 빼먹어서, 근교 나라를 지정해 따로 훑는다
     rcfg = cfg.get("explore_regions") or {}
     areas = rcfg.get("areas") or []
-    last = history.get("region_explore_last")
+    last = history.get("near_explore_last")
     due = not last or (today - date.fromisoformat(last)).days >= rcfg.get("every_days", 3)
     if not areas or not due:
         return
     for area in areas:
-        for duration in rcfg.get("durations", [2]):
+        for duration in area.get("durations", [2]):
             try:
                 data = serp.search({
                     "engine": "google_travel_explore",
@@ -187,12 +190,12 @@ def run_explore(serp: Serp, cfg: dict, history: dict, today: date) -> None:
                 })
             except RuntimeError as exc:
                 if "Empty results" in str(exc):
-                    print(f"장거리 Explore {area['name']}: 결과 없음")
+                    print(f"지역 Explore {area['name']}: 결과 없음")
                     continue
                 raise
             n = _record_explore(data, duration, cfg, history, today)
-            print(f"장거리 Explore {area['name']} (기간 {duration}): 도착지 {n}곳")
-    history["region_explore_last"] = today.isoformat()
+            print(f"지역 Explore {area['name']} (기간 {duration}): 도착지 {n}곳")
+    history["near_explore_last"] = today.isoformat()
 
 
 def explore_reserve(cfg: dict, today: date) -> int:
@@ -200,19 +203,23 @@ def explore_reserve(cfg: dict, today: date) -> int:
     rcfg = cfg.get("explore_regions") or {}
     per_run = len(cfg["explore_durations"])
     if rcfg.get("areas"):
-        per_run += len(rcfg["areas"]) * len(rcfg.get("durations", [2])) / max(rcfg.get("every_days", 1), 1)
+        per_run += sum(len(a.get("durations", [2])) for a in rcfg["areas"]) / max(rcfg.get("every_days", 1), 1)
     next_month = (today.replace(day=28) + timedelta(days=4)).replace(day=1)
     days_left = (next_month - today).days - 1
     return int(per_run * days_left + 0.999)
 
 
-def price_cap(cfg: dict, country: str) -> int | None:
-    """도착 국가에 맞는 수하물 포함 가격 상한. 이보다 비싸면 싸져도 알리지 않는다."""
-    caps = cfg.get("price_caps") or {}
-    for group in caps.get("groups", []):
-        if country in group.get("countries", []):
-            return group["max_total"]
-    return caps.get("default")
+def is_near(cfg: dict, country: str) -> bool:
+    return country in cfg["near_countries"]
+
+
+def tier_of(cfg: dict, fare: int) -> str | None:
+    """왕복 운임(수하물 제외)으로 등급을 매긴다. 상한을 넘으면 None."""
+    if fare <= cfg["tiers"]["hot_max"]:
+        return "hot"
+    if fare <= cfg["tiers"]["good_max"]:
+        return "good"
+    return None
 
 
 def baseline_ref(baseline: dict, code: str, start_iso: str) -> dict | None:
@@ -234,56 +241,48 @@ def baseline_ref(baseline: dict, code: str, start_iso: str) -> dict | None:
 
 
 def pick_candidates(cfg: dict, history: dict, today: date, baseline: dict | None = None) -> list[dict]:
-    """오늘 가격이 평소보다 충분히 싼 도착지를 고른다.
+    """오늘 운임이 상한 이하인 근교 도착지를 싼 순서로 고른다.
 
-    자체 기록이 min_history_points일 이상 쌓인 도착지는 기록 중앙값과,
-    아직 기록이 적은 도착지는 미리 모아 둔 평소 가격(baseline.json)과 비교한다.
+    최근에 정밀 검사한 곳은 recheck_cooldown_days 동안 쉬되, 그때보다 더 싸졌으면 바로 다시 본다.
     """
-    ccfg = cfg["candidate"]
-    base_drop = ccfg.get("baseline_drop_ratio", 0.05)
     baseline = baseline or {}
     today_s = today.isoformat()
     cooldown = timedelta(days=cfg["recheck_cooldown_days"])
     out = []
     for code, entry in history.get("destinations", {}).items():
+        if not is_near(cfg, entry.get("country", "")):
+            continue
         todays = [p for p in entry["prices"] if p["d"] == today_s]
         if not todays:
             continue
-        best_today = min(todays, key=lambda p: p["p"])
-        cap = price_cap(cfg, entry.get("country", ""))
-        if cap and best_today["p"] > cap:
-            continue
-        # 이전 날짜별 최저가
-        daily: dict[str, int] = {}
-        for p in entry["prices"]:
-            if p["d"] != today_s:
-                daily[p["d"]] = min(daily.get(p["d"], p["p"]), p["p"])
-        ref = baseline_ref(baseline, code, best_today["start"])
-        if len(daily) >= ccfg["min_history_points"]:
-            median = statistics.median(daily.values())
-            need, source = ccfg["min_drop_ratio"], "기록"
-        elif ref:
-            # Explore 가격은 여러 날짜 중 최저가라, 달력에서도 그 달의 최저가와 비교해야 공정하다.
-            median = ref["min"]
-            # 그 달 자료가 없어 다른 달 값으로 대신할 때는 더 크게 떨어져야 후보로 본다
-            need = base_drop if ref["scope"] != "월 자료 없음" else ccfg.get("baseline_fallback_drop_ratio", 0.20)
-            source = f"평소 달력 월 최저가({ref['scope']})"
-        else:
-            continue
-        drop = (median - best_today["p"]) / median
-        if drop < need:
+        best = min(todays, key=lambda p: p["p"])
+        tier = tier_of(cfg, best["p"])
+        if not tier:
             continue
         last = entry.get("last_checked")
         if last and today - date.fromisoformat(last) < cooldown:
-            continue
+            last_price = entry.get("last_checked_price")
+            if last_price and best["p"] > last_price * (1 - cfg["realert_drop_ratio"]):
+                continue
+        ref = baseline_ref(baseline, code, best["start"])
         out.append({
             "code": code, "name": entry.get("name", code), "country": entry.get("country", ""),
-            "explore_price": best_today["p"], "median": int(median), "drop": drop,
-            "start": best_today["start"], "ref_source": source,
+            "explore_price": best["p"], "tier": tier, "start": best["start"], "end": best.get("end"),
             "baseline_p25": ref["p25"] if ref else None,
         })
-    out.sort(key=lambda c: c["drop"], reverse=True)
+    out.sort(key=lambda c: c["explore_price"])
     return out[: cfg["max_candidates_per_run"]]
+
+
+def lengths_to_check(cfg: dict, cand: dict) -> list[int]:
+    """Explore가 찾은 일정 길이를 맨 앞에 두고, 나머지는 설정의 길이로 채운다."""
+    lengths = []
+    if cand.get("end"):
+        n = (date.fromisoformat(cand["end"]) - date.fromisoformat(cand["start"])).days
+        if n > 0:
+            lengths.append(n)
+    lengths += [n for n in cfg["trip_lengths_days"] if n not in lengths]
+    return lengths[: cfg["max_checks_per_candidate"]]
 
 
 # ─────────────────────────── 2단계: 정밀 검사 ───────────────────────────
@@ -371,7 +370,7 @@ def check_candidate(serp: Serp, cfg: dict, cand: dict) -> list[dict]:
                 continue
             fee, estimated = baggage_fee(itin, cfg)
             total = price + fee
-            if best is None or total < best["total"]:
+            if best is None or price < best["fare"]:
                 flights = itin.get("flights", []) or []
                 best = {
                     "fare": price, "bag_fee": fee, "bag_estimated": estimated, "total": total,
@@ -388,7 +387,7 @@ def check_candidate(serp: Serp, cfg: dict, cand: dict) -> list[dict]:
         if best is None:
             continue
 
-        discount = (typical_low - best["total"]) / typical_low if typical_low else None
+        discount = (typical_low - best["fare"]) / typical_low if typical_low else None
         best.update({
             "dest_code": cand["code"], "dest_name": cand["name"], "country": cand["country"],
             "outbound": start.isoformat(), "return": ret.isoformat(), "nights": n,
@@ -401,19 +400,17 @@ def check_candidate(serp: Serp, cfg: dict, cand: dict) -> list[dict]:
     return results
 
 
-def classify(deal: dict, cfg: dict) -> str | None:
-    cap = price_cap(cfg, deal.get("country", ""))
-    if cap and deal["total"] > cap:
-        return None
+def discount_text(deal: dict) -> str:
     d = deal["discount"]
-    if d is not None:
-        if d >= cfg["deal"]["hot_ratio"]:
-            return "hot"
-        if d >= cfg["deal"]["good_ratio"]:
-            return "good"
-        return None
-    # 평소 가격대 정보가 없을 때는 Google 판정만 사용
-    return "good" if deal.get("price_level") == "low" else None
+    if d is None:
+        return "Google 판정 '낮음'" if deal.get("price_level") == "low" else "평소 가격 정보 없음"
+    return f"평소보다 {d * 100:.0f}% 저렴" if d >= 0.01 else "평소 최저 수준" if d > -0.05 else "평소 최저가보다는 비쌈"
+
+
+def bag_text(deal: dict) -> str:
+    if deal["bag_fee"]:
+        return f"위탁수하물 추가 시 약 {won(deal['total'])} (추정)"
+    return "추가 요금 표시 없음 (예약 전 확인)"
 
 
 def should_alert(deal: dict, alerts: dict, cfg: dict) -> bool:
@@ -421,12 +418,12 @@ def should_alert(deal: dict, alerts: dict, cfg: dict) -> bool:
     prev = alerts.get(key)
     if prev is None:
         return True
-    return deal["total"] <= prev["total"] * (1 - cfg["deal"]["realert_drop_ratio"])
+    return deal["fare"] <= prev.get("fare", prev.get("total", 0)) * (1 - cfg["realert_drop_ratio"])
 
 
 def remember_alert(deal: dict, alerts: dict, today: date) -> None:
     key = f"{deal['dest_code']}|{deal['outbound']}|{deal['return']}"
-    alerts[key] = {"total": deal["total"], "d": today.isoformat()}
+    alerts[key] = {"fare": deal["fare"], "d": today.isoformat()}
 
 
 def prune_alerts(alerts: dict, today: date) -> None:
@@ -439,8 +436,7 @@ def prune_alerts(alerts: dict, today: date) -> None:
 # ─────────────────────────── 3단계: 메일 ───────────────────────────
 
 def deal_lines(deal: dict) -> str:
-    tier = "🔥 떨이" if deal["tier"] == "hot" else "👀 괜찮음"
-    disc = f"{deal['discount'] * 100:.0f}% 저렴" if deal["discount"] is not None else "Google 판정 '낮음'"
+    tier = "🔥 대박" if deal["tier"] == "hot" else "👀 괜찮음"
     typical = deal["typical_range"]
     typical_s = f"{won(typical[0])} ~ {won(typical[1])}" if typical and len(typical) >= 2 else "정보 없음"
     if deal["layovers"]:
@@ -450,13 +446,11 @@ def deal_lines(deal: dict) -> str:
         route = f"경유 {deal['stops']}회 ({lay})"
     else:
         route = "직항"
-    bag = (f"운임 {won(deal['fare'])} + 수하물 {won(deal['bag_fee'])}"
-           + (" (추정)" if deal["bag_estimated"] else "")) if deal["bag_fee"] else "수하물 포함 운임"
     return (
         f"{tier} | {deal['dest_name']} ({deal['dest_code']}, {deal['country']})\n"
         f"  {deal['origin']} 출발 {deal['outbound']} → 귀국 {deal['return']} ({deal['nights']}일 뒤)\n"
-        f"  수하물 포함 {won(deal['total'])}  [{bag}]\n"
-        f"  평소 가격대 {typical_s} 대비 {disc}\n"
+        f"  왕복 {won(deal['fare'])}  [수하물: {bag_text(deal)}]\n"
+        f"  평소 가격대 {typical_s}{' · ' + discount_text(deal) if deal['discount'] is not None else ''}\n"
         f"  {', '.join(deal['airlines'])} · {route}\n"
         f"  {deal['link']}\n"
     )
@@ -465,7 +459,7 @@ def deal_lines(deal: dict) -> str:
 SUMMARY_SYSTEM = (
     "너는 항공권 특가 알림 메일의 첫머리를 쓰는 비서다. 입력 JSON에 있는 사실만 쓰고, 없는 정보는 지어내지 마라. "
     "한국어로, 3~6줄의 평문으로 쓴다(마크다운·이모지 표 금지). 가장 눈에 띄는 건을 먼저 짚고, "
-    "가격은 수하물 포함 가격(total) 기준으로 말한다. bag_estimated가 true면 수하물 요금이 추정치라고 짧게 밝힌다. "
+    "가격은 왕복 운임(fare) 기준으로 말하고 수하물은 별도라고 짧게 밝힌다. total은 수하물 추정 요금을 더한 값이다. tier가 hot이면 15만 원 이하 대박, good이면 20만 원 이하다. "
     "24시간 이상 경유가 있으면 '경유지 여행 가능'처럼 장점으로 언급해도 된다."
 )
 
@@ -527,7 +521,7 @@ def build_email(deals: list[dict], summary: str | None, sample: bool = False) ->
         parts.append(f"🔥 {len(hot)}건")
     if good:
         parts.append(f"👀 {len(good)}건")
-    subject = f"[떨이 항공권] {' · '.join(parts)} - {deals[0]['dest_name']} {won(deals[0]['total'])}부터"
+    subject = f"[근교 항공권] {' · '.join(parts)} - {deals[0]['dest_name']} 왕복 {won(deals[0]['fare'])}부터"
     body = []
     if summary:
         body += [summary, "", "─" * 40, ""]
@@ -536,17 +530,16 @@ def build_email(deals: list[dict], summary: str | None, sample: bool = False) ->
     for d in hot + good:
         groups.setdefault(d["dest_code"], []).append(d)
     for items in groups.values():
-        items.sort(key=lambda d: d["total"])
+        items.sort(key=lambda d: d["fare"])
         body.append(deal_lines(items[0]).rstrip("\n"))
         if len(items) > 1:
             body.append("  다른 기간:")
             for d in sorted(items[1:], key=lambda d: d["nights"]):
-                disc = f", {d['discount'] * 100:.0f}% 저렴" if d["discount"] is not None else ""
                 mark = "🔥" if d["tier"] == "hot" else "👀"
-                body.append(f"   {mark} {d['outbound']}~{d['return']} ({d['nights']}일): {won(d['total'])}{disc}")
+                body.append(f"   {mark} {d['outbound']}~{d['return']} ({d['nights']}일): {won(d['fare'])}")
                 body.append(f"      {d['link']}")
         body.append("")
-    body.append("※ 수하물 요금 '(추정)'은 항공사별 대략적인 금액입니다. 예약 전 실제 요금을 확인하세요.")
+    body.append("※ 가격은 위탁수하물을 뺀 왕복 운임입니다. 수하물 추정액은 대략적이니 예약 전 확인하세요.")
     body.append("※ 경유 조건은 가는 편 기준으로 확인했습니다. 오는 편은 링크에서 확인하세요.")
     return subject, "\n".join(body), build_email_html(deals, summary, sample)
 
@@ -575,12 +568,12 @@ def build_email_html(deals: list[dict], summary: str | None, sample: bool = Fals
     font = "-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Malgun Gothic',sans-serif"
     ink, sub, line, bg = "#1f2328", "#6b7280", "#e5e7eb", "#f4f5f7"
     tier_style = {
-        "hot": ("떨이", "#b42318", "#fef3f2"),
+        "hot": ("대박", "#b42318", "#fef3f2"),
         "good": ("괜찮음", "#175cd3", "#eff8ff"),
     }
 
     groups: dict[str, list[dict]] = {}
-    for d in sorted(deals, key=lambda d: (d["tier"] != "hot", d["total"])):
+    for d in sorted(deals, key=lambda d: (d["tier"] != "hot", d["fare"])):
         groups.setdefault(d["dest_code"], []).append(d)
 
     def row(k: str, v: str) -> str:
@@ -589,13 +582,10 @@ def build_email_html(deals: list[dict], summary: str | None, sample: bool = Fals
 
     cards = []
     for items in groups.values():
-        items.sort(key=lambda d: d["total"])
+        items.sort(key=lambda d: d["fare"])
         top = items[0]
         label, color, tint = tier_style.get(top["tier"], tier_style["good"])
-        if top["discount"] is not None:
-            disc = f"평소보다 {top['discount'] * 100:.0f}% 저렴"
-        else:
-            disc = "Google 판정 '낮음'"
+        disc = discount_text(top)
         typical = top["typical_range"]
         if typical and len(typical) >= 2:
             typical_s = f"{won(typical[0])} ~ {won(typical[1])}"
@@ -603,23 +593,18 @@ def build_email_html(deals: list[dict], summary: str | None, sample: bool = Fals
             typical_s = "정보 없음"
         if top.get("typical_source") == "평소 달력":
             typical_s += " (달력 기준)"
-        if top["bag_fee"]:
-            est = " (추정)" if top["bag_estimated"] else ""
-            bag = f"운임 {won(top['fare'])} + 수하물 {won(top['bag_fee'])}{est}"
-        else:
-            bag = "수하물 포함 운임"
 
         others = ""
         if len(items) > 1:
             rows = []
             for d in sorted(items[1:], key=lambda d: d["nights"]):
-                dd = f"{d['discount'] * 100:.0f}%↓" if d["discount"] is not None else ""
+                dd = tier_style[d["tier"]][0]
                 rows.append(
                     f'<tr><td style="padding:7px 0;border-top:1px solid {line};color:{ink};">'
                     f'{_md(d["outbound"])} → {_md(d["return"])} · {d["nights"]}박</td>'
                     f'<td style="padding:7px 0;border-top:1px solid {line};text-align:right;white-space:nowrap;">'
                     f'<a href="{escape(d["link"])}" style="color:{ink};text-decoration:none;font-weight:600;">'
-                    f'{won(d["total"])}</a> <span style="color:{color};font-size:12px;">{dd}</span></td></tr>')
+                    f'{won(d["fare"])}</a> <span style="color:{color};font-size:12px;">{dd}</span></td></tr>')
             others = (f'<div style="margin-top:16px;font-size:12px;color:{sub};">다른 기간</div>'
                       f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
                       f'style="font-size:13px;margin-top:4px;">{"".join(rows)}</table>')
@@ -632,11 +617,11 @@ def build_email_html(deals: list[dict], summary: str | None, sample: bool = Fals
   <span style="font-size:12px;color:{sub};margin-left:6px;">{escape(top['country'])}</span>
   <div style="font-size:20px;font-weight:700;color:{ink};margin:8px 0 2px;">{escape(top['dest_name'])} <span style="font-size:14px;color:{sub};font-weight:400;">{top['dest_code']}</span></div>
   <div style="font-size:14px;color:{sub};">{top['origin']} 출발 · {_md(top['outbound'])} → {_md(top['return'])} · {top['nights']}박</div>
-  <div style="margin:14px 0 2px;"><span style="font-size:28px;font-weight:800;color:{ink};letter-spacing:-0.5px;">{won(top['total'])}</span><span style="font-size:13px;color:{sub};margin-left:6px;">수하물 포함</span></div>
+  <div style="margin:14px 0 2px;"><span style="font-size:28px;font-weight:800;color:{ink};letter-spacing:-0.5px;">{won(top['fare'])}</span><span style="font-size:13px;color:{sub};margin-left:6px;">왕복 · 위탁수하물 별도</span></div>
   <div style="font-size:14px;font-weight:700;color:{color};margin-bottom:12px;">{disc}</div>
   <table role="presentation" cellpadding="0" cellspacing="0" style="font-size:13px;line-height:1.5;">
     {row("평소", typical_s)}
-    {row("요금", bag)}
+    {row("수하물", bag_text(top))}
     {row("항공사", escape(", ".join(top['airlines'])))}
     {row("경로", escape(_route_text(top)))}
   </table>
@@ -662,7 +647,7 @@ def build_email_html(deals: list[dict], summary: str | None, sample: bool = Fals
                        f'<b>견본 메일</b> · 레이아웃 확인용으로 만든 가짜 데이터예요. '
                        f'가격·날짜는 실제가 아니라서 링크를 눌러도 같은 가격이 나오지 않아요.</td></tr></table>')
     hot_n = sum(1 for d in deals if d["tier"] == "hot")
-    head = f"오늘 찾은 항공권 {len(groups)}곳" + (f" · 떨이 {hot_n}건" if hot_n else "")
+    head = f"오늘 찾은 항공권 {len(groups)}곳" + (f" · 대박 {hot_n}건" if hot_n else "")
     return f"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"></head>
 <body style="margin:0;padding:0;background:{bg};">
@@ -670,12 +655,13 @@ def build_email_html(deals: list[dict], summary: str | None, sample: bool = Fals
 <tr><td align="center" style="padding:24px 12px;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;font-family:{font};">
 <tr><td style="padding:0 4px 14px;">
-  <div style="font-size:12px;color:{sub};">떨이 항공권 · 인천/김포 출발</div>
+  <div style="font-size:12px;color:{sub};">근교 항공권 · 인천/김포 출발</div>
   <div style="font-size:22px;font-weight:800;color:{ink};margin-top:2px;">{head}</div>
 </td></tr>
 <tr><td>{sample_html}{summary_html}{"".join(cards)}</td></tr>
 <tr><td style="padding:4px 4px 0;font-size:12px;line-height:1.6;color:{sub};">
-  수하물 '(추정)'은 항공사별 대략적인 금액이라 예약 전 실제 요금을 확인하세요.<br>
+  대박은 왕복 15만 원 이하, 괜찮음은 20만 원 이하입니다(위탁수하물 별도).<br>
+  수하물 추정액은 항공사별 대략적인 금액이라 예약 전 실제 요금을 확인하세요.<br>
   경유 조건(6시간 이하 또는 24시간 이상)은 가는 편만 확인했습니다.
 </td></tr>
 </table></td></tr></table></body></html>"""
@@ -683,18 +669,18 @@ def build_email_html(deals: list[dict], summary: str | None, sample: bool = Fals
 
 SAMPLE_DEALS = [
     {"tier": "hot", "dest_code": "KIX", "dest_name": "Osaka", "country": "Japan", "origin": "ICN",
-     "outbound": "2027-04-29", "return": "2027-05-03", "nights": 4, "fare": 200777, "bag_fee": 0,
-     "bag_estimated": False, "total": 200777, "discount": 0.21, "typical_range": [255000, 400000],
+     "outbound": "2027-04-29", "return": "2027-05-03", "nights": 4, "fare": 148000, "bag_fee": 0,
+     "bag_estimated": False, "total": 148000, "discount": 0.42, "typical_range": [255000, 400000],
      "typical_source": "Google", "price_level": "low", "airlines": ["Jeju Air"], "stops": 0, "layovers": [],
      "link": "https://www.google.com/travel/flights?q=Flights%20to%20KIX%20from%20ICN%20on%202027-04-29%20through%202027-05-03"},
     {"tier": "good", "dest_code": "KIX", "dest_name": "Osaka", "country": "Japan", "origin": "ICN",
      "outbound": "2027-04-29", "return": "2027-05-05", "nights": 6, "fare": 180000, "bag_fee": 90000,
-     "bag_estimated": True, "total": 270000, "discount": 0.12, "typical_range": [300000, 450000],
+     "bag_estimated": True, "total": 270000, "discount": 0.40, "typical_range": [300000, 450000],
      "typical_source": "Google", "price_level": "low", "airlines": ["Peach Aviation"], "stops": 0, "layovers": [],
      "link": "https://www.google.com/travel/flights?q=Flights%20to%20KIX%20from%20ICN%20on%202027-04-29%20through%202027-05-05"},
     {"tier": "good", "dest_code": "HIJ", "dest_name": "Hiroshima", "country": "Japan", "origin": "ICN",
-     "outbound": "2027-01-28", "return": "2027-02-01", "nights": 4, "fare": 226700, "bag_fee": 0,
-     "bag_estimated": False, "total": 226700, "discount": 0.14, "typical_range": [265000, 475000],
+     "outbound": "2027-01-28", "return": "2027-02-01", "nights": 4, "fare": 196700, "bag_fee": 0,
+     "bag_estimated": False, "total": 196700, "discount": 0.26, "typical_range": [265000, 475000],
      "typical_source": "Google", "price_level": "low", "airlines": ["Jeju Air"], "stops": 1,
      "layovers": [{"airport": "Fukuoka Airport", "minutes": 135, "overnight": False}],
      "link": "https://www.google.com/travel/flights?q=Flights%20to%20HIJ%20from%20ICN%20on%202027-01-28%20through%202027-02-01"},
@@ -751,7 +737,7 @@ def main() -> int:
     if args.test_email:
         _, body, html = build_email(SAMPLE_DEALS, None, sample=True)
         body = "[견본] 아래 가격·날짜는 레이아웃 확인용 가짜 데이터입니다.\n\n" + body
-        send_email("[떨이 항공권] 테스트 메일 (견본)", body, html)
+        send_email("[근교 항공권] 테스트 메일 (견본)", body, html)
         print("테스트 메일을 보냈습니다.")
         return 0
 
@@ -766,7 +752,7 @@ def main() -> int:
         # 가장 최근 기록에서 싼 도착지 N곳을 Google Flights로 조회해 평소 가격대와 비교
         rows = []
         for code, entry in history.get("destinations", {}).items():
-            if not entry["prices"]:
+            if not entry["prices"] or not is_near(cfg, entry.get("country", "")):
                 continue
             last_d = max(p["d"] for p in entry["prices"])
             best = min((p for p in entry["prices"] if p["d"] == last_d), key=lambda p: p["p"])
@@ -794,7 +780,7 @@ def main() -> int:
             else:
                 disc = f"{-d['discount'] * 100:.0f}% 비쌈"
             print(f"{d['dest_name']} ({code}) {d['outbound']}~{d['return']} | Explore {won(explore_price)} | "
-                  f"수하물 포함 {won(d['total'])}{' (추정 포함)' if d['bag_estimated'] else ''} | "
+                  f"운임 {won(d['fare'])} | 수하물 더하면 {won(d['total'])} | "
                   f"Google 판정 {d['price_level']} | 평소 {typical_s} | 평소 하한 대비 {disc} | "
                   f"{', '.join(d['airlines'])}")
         print(f"이번 달 SerpApi 사용: {usage['count']}/{cfg['monthly_search_limit']}회")
@@ -806,10 +792,10 @@ def main() -> int:
         run_explore(serp, cfg, history, today)
         candidates = pick_candidates(cfg, history, today, load_json(BASELINE_FILE, {}))
         print(f"후보 {len(candidates)}개: " + ", ".join(
-            f"{c['code']} {won(c['explore_price'])} (기준 {won(c['median'])}, {c['ref_source']}, -{c['drop'] * 100:.0f}%)"
+            f"{c['code']} {won(c['explore_price'])} ({c['tier']}, {c['start']}~{c['end']})"
             for c in candidates))
         # 정밀 검사 몫: Explore용을 월말까지 떼어 두고 남는 횟수를 남은 날수로 나눠 매일 적립한다
-        per_check = len(cfg["trip_lengths_days"])
+        per_check = cfg["max_checks_per_candidate"]
         reserve = explore_reserve(cfg, today)
         next_month = (today.replace(day=28) + timedelta(days=4)).replace(day=1)
         surplus = max(serp.remaining() - reserve, 0)
@@ -819,13 +805,23 @@ def main() -> int:
         usage["credit"] = min(usage.get("credit", 0), surplus)
         print(f"정밀 검사 적립 {usage['credit']:.1f}회 (검사 1번에 {per_check}회, 월말까지 Explore용 {reserve}회 예약)")
         for cand in candidates:
-            if usage["credit"] < per_check:
-                print("적립분이 부족해 오늘 정밀 검사는 건너뜁니다.")
-                break
-            usage["credit"] -= per_check
-            history["destinations"][cand["code"]]["last_checked"] = today.isoformat()
-            for deal in check_candidate(serp, cfg, cand):
-                tier = classify(deal, cfg)
+            lengths = lengths_to_check(cfg, cand)
+            if cand["tier"] == "hot":
+                # 대박 가격은 적립을 기다리지 않는다. 여유가 없으면 Explore가 찾은 일정 하나만이라도 확인한다
+                spare = max(serp.remaining() - reserve, 1)
+                lengths = lengths[:spare]
+            elif usage["credit"] < len(lengths):
+                print(f"적립분이 부족해 {cand['code']} 정밀 검사는 건너뜁니다.")
+                continue
+            usage["credit"] = max(usage["credit"] - len(lengths), 0)
+            found = check_candidate(serp, {**cfg, "trip_lengths_days": lengths}, cand)
+            entry = history["destinations"][cand["code"]]
+            entry["last_checked"] = today.isoformat()
+            entry["last_checked_price"] = cand["explore_price"]
+            for deal in found:
+                print(f"  {deal['dest_code']} {deal['outbound']}~{deal['return']}: {won(deal['fare'])} "
+                      f"({', '.join(deal['airlines'])}, 경유 {deal['stops']}회)")
+                tier = tier_of(cfg, deal["fare"])
                 if tier and should_alert(deal, alerts, cfg):
                     deal["tier"] = tier
                     deals.append(deal)
@@ -835,7 +831,7 @@ def main() -> int:
     print(f"이번 달 SerpApi 사용: {usage['count']}/{cfg['monthly_search_limit']}회")
 
     if deals:
-        deals.sort(key=lambda d: (d["tier"] != "hot", d["total"]))
+        deals.sort(key=lambda d: (d["tier"] != "hot", d["fare"]))
         subject, body, html = build_email(deals, claude_summary(deals, cfg))
         if args.dry_run:
             print(f"\n제목: {subject}\n\n{body}")
@@ -845,7 +841,7 @@ def main() -> int:
                 remember_alert(d, alerts, today)
             print(f"메일 발송: {subject}")
     else:
-        print("알릴 만한 떨이가 없습니다.")
+        print("알릴 만한 항공권이 없습니다.")
 
     if not args.dry_run:
         prune_alerts(alerts, today)

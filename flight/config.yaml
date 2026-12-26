@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────
-# 떨이 항공권 감시 설정
+# 근교 항공권 감시 설정
 # ─────────────────────────────────────────────
 
 # 출발 공항 (쉼표로 여러 개)
@@ -13,73 +13,35 @@ explore_departures: ["/m/0hsqf", "ICN", "GMP"]
 #   1 = 주말, 2 = 1주, 3 = 2주
 explore_durations: [1, 2]
 
-# 장거리(유럽·북미·오세아니아)는 기본 Explore에 안 나와서 도착 지역을 지정해 따로 훑는다.
-# 지역당 검색 1회 × every_days일에 한 번. 매일(1)이면 하루 4회.
-# Explore에 쓸 횟수는 월말까지 먼저 떼어 두고, 남는 횟수로만 정밀 검사를 한다.
+# 기본 Explore는 후쿠오카 같은 도시를 빼먹어서, 근교 나라를 지정해 따로 훑는다.
+# 검색 횟수 = 기본 2회 + 아래 durations 합계 (매일 5회, 월 155회쯤)
 explore_regions:
   every_days: 1
-  durations: [2]            # 2 = 1주
   areas:
-    - {name: 유럽, id: "/m/02j9z"}
-    - {name: 미국, id: "/m/09c7w0"}
-    - {name: 캐나다, id: "/m/0d060g"}
-    - {name: 오세아니아, id: "/m/05nrg"}
+    - {name: 일본, id: "/m/03_3d", durations: [1, 2]}
+    - {name: 중국, id: "/m/0d05w3", durations: [1]}
 
-# 수하물 포함 가격 상한. 평소보다 싸져도 이 금액을 넘으면 알리지 않는다.
-# countries는 Google 결과의 영문 국가명. 어느 그룹에도 없으면 default.
-price_caps:
-  default: 1000000          # 아래 어디에도 없는 나라(팔라우·중남미 등) 100만 원
-  groups:
-    - name: 일본·중국
-      max_total: 200000
-      countries: [Japan, China]
-    - name: 동아시아
-      max_total: 300000
-      countries: [Taiwan, Hong Kong, Macao, Macau, Mongolia, South Korea]
-    - name: 중동·중앙아시아·서아시아
-      max_total: 500000
-      countries: [United Arab Emirates, Qatar, Bahrain, Saudi Arabia, Oman, Kuwait, Jordan, Israel,
-                  Lebanon, Iraq, Iran, Georgia, Armenia, Azerbaijan, Kazakhstan, Uzbekistan,
-                  Kyrgyzstan, Tajikistan, Turkmenistan]
-    - name: 호주
-      max_total: 600000
-      countries: [Australia, New Zealand]
-    - name: 유럽
-      max_total: 700000
-      countries: [France, United Kingdom, Italy, Spain, Portugal, Germany, Netherlands, Belgium,
-                  Luxembourg, Switzerland, Austria, Czechia, Czech Republic, Poland, Hungary,
-                  Slovakia, Slovenia, Croatia, Serbia, Bosnia and Herzegovina, Montenegro,
-                  Albania, North Macedonia, Greece, Cyprus, Malta, Bulgaria, Romania, Moldova,
-                  Ukraine, Belarus, Lithuania, Latvia, Estonia, Finland, Sweden, Norway, Denmark,
-                  Iceland, Ireland, Turkey, Türkiye, Russia]
-    - name: 아프리카
-      max_total: 800000
-      countries: [Egypt, Morocco, Tunisia, Algeria, South Africa, Kenya, Tanzania, Ethiopia,
-                  Mauritius, Seychelles, Madagascar, Nigeria, Ghana, Senegal, Rwanda, Uganda,
-                  Namibia, Botswana, Zimbabwe, Zambia]
-    - name: 동남아
-      max_total: 300000
-      countries: [Thailand, Vietnam, Philippines, Singapore, Malaysia, Indonesia, Cambodia, Laos,
-                  Myanmar, Myanmar (Burma), Brunei, Timor-Leste]
-    - name: 남아시아
-      max_total: 500000
-      countries: [India, Nepal, Sri Lanka, Bangladesh, Pakistan, Maldives, Bhutan]
-    - name: 괌·사이판
-      max_total: 250000
-      countries: [Guam, Northern Mariana Islands]
-    - name: 미국·캐나다
-      max_total: 1000000
-      countries: [United States, Canada]
+# 알림을 볼 나라 (Google 결과의 영문 국가명)
+near_countries: [Japan, Taiwan, China, Hong Kong, Macao, Macau]
 
-# 2단계 정밀 검사에서 확인할 여행 기간 (일 단위, 출발일 기준 귀국일 = 출발일 + N)
-# 후보 1개당 이 목록 길이만큼 검색이 소모됩니다.
-trip_lengths_days: [3, 4, 5, 6, 8]
+# 왕복 운임 기준 (원, 위탁수하물 제외)
+tiers:
+  hot_max: 150000           # 이하면 🔥 대박
+  good_max: 200000          # 이하면 👀 괜찮음. 넘으면 알리지 않음
+
+# 2단계 정밀 검사에서 확인할 여행 기간 (귀국일 = 출발일 + N).
+# Explore가 찾은 일정 길이를 먼저 보고, 남는 자리를 아래 길이로 채운다.
+trip_lengths_days: [3, 4, 2]
+max_checks_per_candidate: 3
 
 # 하루에 정밀 검사할 후보 도착지 수
-max_candidates_per_run: 1
+max_candidates_per_run: 3
 
-# 같은 도착지를 다시 정밀 검사하기까지 기다릴 일수
+# 같은 도착지를 다시 정밀 검사하기까지 기다릴 일수 (그새 3% 이상 싸지면 바로 다시 봄)
 recheck_cooldown_days: 3
+
+# 이미 알린 일정은 이만큼 더 내려야 다시 알림
+realert_drop_ratio: 0.03
 
 # SerpApi 월 사용 한도 (무료 250회 중 여유분을 남겨둠)
 monthly_search_limit: 240
@@ -87,20 +49,6 @@ monthly_search_limit: 240
 # 이 날짜 사이에 출발하는 일정은 제외 (예: 시험 기간). 없으면 빈 목록.
 exclude_date_ranges: []
 #  - ["2026-12-08", "2026-12-19"]
-
-# ── 1단계 후보 선정 기준 ──
-candidate:
-  min_history_points: 3     # 최소 며칠치 기록이 쌓여야 비교 시작
-  min_drop_ratio: 0.10      # 기록 중앙값보다 10% 이상 싸면 후보
-  # 기록이 아직 적은 도착지는 data/baseline.json(Google Flights 달력에서 미리 모은 평소 가격)과 비교
-  baseline_drop_ratio: 0.05 # 그 달 달력 최저가보다도 5% 이상 싸면 후보
-  baseline_fallback_drop_ratio: 0.20 # 그 달 자료가 없으면(다른 달 값으로 대신) 20% 이상
-
-# ── 2단계 떨이 판정 기준 (수하물 포함 가격 기준) ──
-deal:
-  hot_ratio: 0.25           # 평소 가격대 하한보다 25% 이상 싸면 🔥
-  good_ratio: 0.10          # 10% 이상 싸면 👀
-  realert_drop_ratio: 0.03  # 이미 알린 일정은 3% 이상 더 내려야 다시 알림
 
 # ── 경유 조건 ──
 # 각 경유 체류 시간이 short_max 이하이거나 long_min 이상이어야 통과 (분 단위)
